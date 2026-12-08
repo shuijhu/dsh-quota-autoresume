@@ -6,7 +6,9 @@
  * next quota reset boundary, and then admits a short "continue" prompt into the
  * same Session so the agent picks the work up again.
  *
- * Reset boundaries are local wall-clock hours (default 5, 10, 15, 20, 24).
+ * Reset boundaries are local wall-clock clock slots (`HH:MM`), default
+ * 00:00, 05:00, 10:00, 15:00 and 20:00. The legacy `resetHours` option is
+ * still honoured and converted to slots.
  *
  * Extension points used:
  *   - `session/event` (durable turn/end) to observe why a turn stopped.
@@ -17,12 +19,24 @@
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_RESET_HOURS,
+  DEFAULT_RESET_SLOTS,
   isQuotaFailure,
-  lastResetBefore,
-  nextResetAfter,
+  lastResetBeforeSlots,
+  nextResetAfterSlots,
+  normalizeSlots,
+  slotsFromHours,
 } from './schedule.js'
+
+/**
+ * Services this plugin needs. The tool and the command are registered through
+ * these services, so Cordis must inject them into the plugin fiber; without
+ * this declaration `ctx.tools` and `ctx.commands` are unavailable and the
+ * registration fails with "cannot get property ... without inject".
+ */
+export const inject = ['tools', 'commands']
 
 /** Default substrings that mark a failure as "the plan ran out". */
 const DEFAULT_QUOTA_PATTERNS = Object.freeze([
@@ -42,6 +56,20 @@ const DEFAULT_QUOTA_PATTERNS = Object.freeze([
 /** Default message handed to the parked Session when the quota is back. */
 const DEFAULT_RESUME_MESSAGE =
   '套餐额度已重置。请继续之前因额度耗尽而中断的任务，从中断处接着做，不要重复已完成的部分；如果任务其实已经完成，只需说明结论。'
+
+/**
+ * Row configuration. Every field is volatile, so the Plugins page can change
+ * them at runtime without restarting the plugin.
+ */
+export const Config = z.object({
+  enabled: z.boolean().default(true).volatile(),
+  resetSlots: z.array(z.string()).default([...DEFAULT_RESET_SLOTS]).volatile(),
+  resetHours: z.array(z.number()).default([...DEFAULT_RESET_HOURS]).volatile(),
+  resumeMessage: z.string().default(DEFAULT_RESUME_MESSAGE).volatile(),
+  detectAllErrors: z.boolean().default(false).volatile(),
+  maxAttempts: z.number().default(0).volatile(),
+  quotaPatterns: z.array(z.string()).default([...DEFAULT_QUOTA_PATTERNS]).volatile(),
+})
 
 const STATE_FILE = 'state.json'
 const LOG_FILE = 'plugin.log'
@@ -87,6 +115,24 @@ function normalizeHours(raw) {
 }
 
 /**
+ * Resolve the effective reset slots.
+ *
+ * `resetSlots` wins when it holds at least one usable `HH:MM` entry; otherwise
+ * the legacy `resetHours` option is converted into slots, so an existing
+ * configuration keeps working unchanged.
+ *
+ * @param {Record<string, unknown> | undefined} raw Raw row config.
+ * @returns {string[]} Effective `HH:MM` slots in clock order.
+ */
+function resolveSlots(raw) {
+  const configured = normalizeSlots(readOption(raw, 'resetSlots', undefined))
+  const source = configured.length
+    ? configured
+    : slotsFromHours(normalizeHours(readOption(raw, 'resetHours', DEFAULT_RESET_HOURS)))
+  return [...source].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+}
+
+/**
  * Compile the configured quota patterns, skipping unusable ones.
  * @param {unknown} raw Configured value.
  * @returns {RegExp[]} Effective patterns.
@@ -112,14 +158,16 @@ function normalizePatterns(raw) {
 /**
  * Read and validate the effective plugin configuration.
  * @param {Record<string, unknown> | undefined} raw Raw row config.
- * @returns {{enabled: boolean, hours: number[], patterns: RegExp[], message: string, detectAllErrors: boolean, maxAttempts: number}} Effective configuration.
+ * @returns {{enabled: boolean, slots: string[], hours: number[], patterns: RegExp[], message: string, detectAllErrors: boolean, maxAttempts: number}} Effective configuration.
  */
 function normalizeConfig(raw) {
   const message = String(readOption(raw, 'resumeMessage', DEFAULT_RESUME_MESSAGE) || DEFAULT_RESUME_MESSAGE)
   const maxAttempts = Number(readOption(raw, 'maxAttempts', 0))
+  const slots = resolveSlots(raw)
   return {
     enabled: readOption(raw, 'enabled', true) !== false,
-    hours: normalizeHours(readOption(raw, 'resetHours', DEFAULT_RESET_HOURS)),
+    slots,
+    hours: slots.map(slot => Number(slot.slice(0, 2))),
     patterns: normalizePatterns(readOption(raw, 'quotaPatterns', DEFAULT_QUOTA_PATTERNS)),
     message,
     detectAllErrors: readOption(raw, 'detectAllErrors', false) === true,
@@ -162,34 +210,29 @@ function scheduleTimeout(callback, delay) {
 
 /**
  * Resolve the callable that admits a prompt into a Session.
- *
- * Cordis only exposes an injected service on its context, so the controller is
- * read from the property first and the raw accessor is only a fallback.
- *
  * @param {import('@deepseek-ai/cordis').Context} ctx Plugin context.
  * @returns {((request: unknown, signal: AbortSignal) => Promise<unknown>) | null} Prompt callable.
  */
 function resolvePrompt(ctx) {
-  try {
-    const controller = ctx.sessionController
-    if (controller && typeof controller.prompt === 'function') {
-      return (request, signal) => controller.prompt(request, signal)
-    }
-  } catch {
-    // Fall through to the generated remote namespace.
-  }
   try {
     const remote = ctx.remote
     if (remote?.session && typeof remote.session.prompt === 'function') {
       return (request, signal) => remote.session.prompt(request, signal)
     }
   } catch {
-    // Fall through to the raw accessor.
+    // Fall through to the backing service.
   }
   try {
     const controller = ctx.get?.('sessionController')
     if (controller && typeof controller.prompt === 'function') {
       return (request, signal) => controller.prompt(request, signal)
+    }
+  } catch {
+    // Fall through to the context property.
+  }
+  try {
+    if (ctx.sessionController && typeof ctx.sessionController.prompt === 'function') {
+      return (request, signal) => ctx.sessionController.prompt(request, signal)
     }
   } catch {
     // No prompt path is available.
@@ -310,7 +353,7 @@ function resolvePrompt(ctx) {
    * @returns {Promise<boolean>} Whether the prompt was accepted.
    */
   const resumeSession = async sessionId => {
-    const prompt = injectedPrompt ?? resolvePrompt(ctx)
+    const prompt = resolvePrompt(ctx)
     if (!prompt) {
       log('error', 'no session prompt service is available; cannot resume')
       return false
@@ -372,7 +415,7 @@ function resolvePrompt(ctx) {
       timerDisposer = null
     }
     if (disposed || !options.enabled) return
-    const target = nextResetAfter(new Date(), options.hours)
+    const target = nextResetAfterSlots(new Date(), options.slots)
     const delay = Math.max(1_000, target.getTime() - Date.now())
     const fire = () => {
       timerDisposer = null
@@ -402,9 +445,10 @@ function resolvePrompt(ctx) {
     const now = new Date()
     return {
       enabled: options.enabled,
+      resetSlots: [...options.slots],
       resetHours: options.hours,
-      nextResetAt: nextResetAfter(now, options.hours).toISOString(),
-      lastResetAt: (lastResetBefore(now, options.hours)?.toISOString() ?? ''),
+      nextResetAt: nextResetAfterSlots(now, options.slots).toISOString(),
+      lastResetAt: (lastResetBeforeSlots(now, options.slots)?.toISOString() ?? ''),
       resumeMessage: options.message,
       parked: [...parked.values()].map(record => ({
         sessionId: record.sessionId,
@@ -413,6 +457,43 @@ function resolvePrompt(ctx) {
         reason: record.reason,
       })),
     }
+  }
+
+  /**
+   * Persist a new reset-slot list into the plugin row configuration and apply
+   * it immediately, so the user can change the reset windows at runtime.
+   *
+   * The row config is written through the config editor, never by rewriting
+   * the profile patch file.
+   *
+   * @param {unknown} slots Requested slot list.
+   * @returns {Promise<{ok: boolean, slots?: string[], reason?: string}>} Outcome.
+   */
+  const applySlots = async slots => {
+    const normalized = normalizeSlots(slots)
+    if (!normalized.length) {
+      return { ok: false, reason: '重置时段无效：需要至少一个 HH:MM 时间点' }
+    }
+    const entry = ctx.fiber?.entry
+    let editor = null
+    try {
+      editor = ctx.get?.('configEditor')
+    } catch {
+      editor = null
+    }
+    if (entry === undefined || !editor || typeof editor.edit !== 'function') {
+      return { ok: false, reason: '当前配置文件不支持在运行时修改重置时段' }
+    }
+    try {
+      await editor.edit(entry, current => ({ ...(current ?? {}), resetSlots: [...normalized] }))
+    } catch (error) {
+      return { ok: false, reason: `写入重置时段失败：${String(error)}` }
+    }
+    options.slots = [...normalized]
+    options.hours = normalized.map(slot => Number(slot.slice(0, 2)))
+    log('info', `reset slots updated to ${options.slots.join(',')}`)
+    scheduleTimer()
+    return { ok: true, slots: [...normalized] }
   }
 
   /**
@@ -425,7 +506,8 @@ function resolvePrompt(ctx) {
     const data = value && typeof value === 'object' ? value : {}
     const lines = []
     lines.push(`套餐自动续跑：${data.enabled ? '已启用' : '已停用'}`)
-    lines.push(`重置时间：${(Array.isArray(data.resetHours) ? data.resetHours : []).join('、')} 点`)
+    const slotList = Array.isArray(data.resetSlots) ? data.resetSlots : []
+    lines.push(`重置时段：${slotList.length ? slotList.join('、') : '未设置'}`)
     lines.push(`下次重置：${data.nextResetAt ?? '未知'}`)
     const parkedList = Array.isArray(data.parked) ? data.parked : []
     lines.push(`待续跑任务：${parkedList.length} 个`)
@@ -458,6 +540,11 @@ function resolvePrompt(ctx) {
           type: 'string',
           description: '目标会话标识；resume_now 缺省时续跑全部待续跑任务。',
         },
+        resetSlots: {
+          type: 'array',
+          items: { type: 'string', pattern: '^[0-2]\\d:[0-5]\\d$' },
+          description: '可选：新的重置时段列表（HH:MM），写入插件配置。',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -467,6 +554,7 @@ function resolvePrompt(ctx) {
         type: 'object',
         properties: {
           enabled: { type: 'boolean' },
+          resetSlots: { type: 'array', items: { type: 'string' } },
           resetHours: { type: 'array', items: { type: 'number' } },
           nextResetAt: { type: 'string' },
           lastResetAt: { type: 'string' },
@@ -476,7 +564,7 @@ function resolvePrompt(ctx) {
           failed: { type: 'array', items: { type: 'string' } },
           forgotten: { type: 'array', items: { type: 'string' } },
         },
-        required: ['enabled', 'resetHours', 'nextResetAt', 'parked'],
+        required: ['enabled', 'resetSlots', 'nextResetAt', 'parked'],
         additionalProperties: false,
       },
       render: renderStatus,
@@ -485,6 +573,13 @@ function resolvePrompt(ctx) {
       const input = args && typeof args === 'object' ? args : {}
       const action = typeof input.action === 'string' ? input.action : 'status'
       const sessionId = typeof input.sessionId === 'string' ? input.sessionId : undefined
+
+      if (Array.isArray(input.resetSlots)) {
+        const applied = await applySlots(input.resetSlots)
+        if (!applied.ok) {
+          return { ...status(), failed: [applied.reason] }
+        }
+      }
 
       if (action === 'resume_now') {
         if (sessionId) {
@@ -518,83 +613,61 @@ function resolvePrompt(ctx) {
 
   log(
     'info',
-    `loaded; enabled=${options.enabled} resetHours=${options.hours.join(',')}`
+    `loaded; enabled=${options.enabled} resetSlots=${options.slots.join(',')}`
     + ` detectAllErrors=${options.detectAllErrors} maxAttempts=${options.maxAttempts}`
     + ` message=${JSON.stringify(options.message)}`,
   )
 
   let disposeTool = null
-  let disposeCommand = null
-  let injectedPrompt = null
+  try {
+    const tools = ctx.get?.('tools') ?? ctx.tools
+    if (tools && typeof tools.register === 'function') {
+      disposeTool = tools.register(toolDefinition)
+      log('info', 'registered the quota_autoresume tool')
+    } else {
+      log('warn', 'tool service is unavailable; the quota_autoresume tool was not registered')
+    }
+  } catch (error) {
+    log('error', `failed to register the quota_autoresume tool: ${String(error)}`)
+  }
 
-  // Cordis only exposes a service on a context that injected it, so the tool,
-  // the command, and the session controller are taken from one injection.
-  ctx.inject(['tools', 'commands', 'sessionController'], child => {
-    try {
-      injectedPrompt = resolvePrompt(child)
-    } catch {
-      injectedPrompt = null
+  let disposeCommand = null
+  try {
+    const commands = ctx.get?.('commands') ?? ctx.commands
+    if (commands && typeof commands.register === 'function') {
+      disposeCommand = commands.register({
+        name: 'quota-resume',
+        description: '套餐额度自动续跑：查看待续跑任务与下次重置时间；加 now 立即续跑全部待续跑任务。',
+        handler: async invocation => {
+          const raw = (invocation?.rawInput ?? '').trim()
+          const text = value => renderStatus(null, value).map(block => block.text).join('\n')
+          if (!raw) {
+            return { kind: 'success', text: text(status()) }
+          }
+          if (raw === 'now' || raw === '立即' || raw === 'all') {
+            const outcome = await resumeAll()
+            return { kind: 'success', text: text({ ...status(), ...outcome }) }
+          }
+          const ok = await resumeSession(raw)
+          if (ok) {
+            parked.delete(raw)
+            await persist()
+          }
+          const summary = text({
+            ...status(),
+            resumed: ok ? [raw] : [],
+            failed: ok ? [] : [raw],
+          })
+          return ok ? { kind: 'success', text: summary } : { kind: 'error', text: summary }
+        },
+      })
+      log('info', 'registered the /quota-resume command')
+    } else {
+      log('warn', 'command service is unavailable; the /quota-resume command was not registered')
     }
-    try {
-      const tools = child.tools
-      if (tools && typeof tools.register === 'function') {
-        disposeTool = tools.register(toolDefinition)
-        log('info', 'registered the quota_autoresume tool')
-      } else {
-        log('warn', 'tool service is unavailable; the quota_autoresume tool was not registered')
-      }
-    } catch (error) {
-      log('error', `failed to register the quota_autoresume tool: ${String(error)}`)
-    }
-    try {
-      const commands = child.commands
-      if (commands && typeof commands.register === 'function') {
-        disposeCommand = commands.register({
-          name: 'quota-resume',
-          description: '套餐额度自动续跑：查看待续跑任务与下次重置时间；加 now 立即续跑全部待续跑任务。',
-          handler: async invocation => {
-            const raw = (invocation?.rawInput ?? '').trim()
-            const text = value => renderStatus(null, value).map(block => block.text).join('\n')
-            if (!raw) {
-              return { kind: 'success', text: text(status()) }
-            }
-            if (raw === 'now' || raw === '立即' || raw === 'all') {
-              const outcome = await resumeAll()
-              return { kind: 'success', text: text({ ...status(), ...outcome }) }
-            }
-            const ok = await resumeSession(raw)
-            if (ok) {
-              parked.delete(raw)
-              await persist()
-            }
-            const summary = text({
-              ...status(),
-              resumed: ok ? [raw] : [],
-              failed: ok ? [] : [raw],
-            })
-            return ok ? { kind: 'success', text: summary } : { kind: 'error', text: summary }
-          },
-        })
-        log('info', 'registered the /quota-resume command')
-      } else {
-        log('warn', 'command service is unavailable; the /quota-resume command was not registered')
-      }
-    } catch (error) {
-      log('error', `failed to register the /quota-resume command: ${String(error)}`)
-    }
-    return () => {
-      try {
-        disposeTool?.()
-      } catch {
-        // Nothing else to do while unloading.
-      }
-      try {
-        disposeCommand?.()
-      } catch {
-        // Nothing else to do while unloading.
-      }
-    }
-  })
+  } catch (error) {
+    log('error', `failed to register the /quota-resume command: ${String(error)}`)
+  }
 
   const disposeAgentError = ctx.on('agent/error', (...args) => {
     const payload = args.find(arg => arg && typeof arg === 'object' && 'agent' in arg && 'error' in arg)
@@ -637,7 +710,7 @@ function resolvePrompt(ctx) {
       }
       scheduleTimer()
       const now = Date.now()
-      const boundary = lastResetBefore(new Date(now), options.hours)
+      const boundary = lastResetBeforeSlots(new Date(now), options.slots)
       const overdue = [...parked.values()].filter(record => boundary && record.parkedAt < boundary.getTime())
       if (overdue.length) {
         log('info', `quota reset already passed for ${overdue.length} parked session(s); resuming now`)

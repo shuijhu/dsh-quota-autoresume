@@ -1,0 +1,35 @@
+{
+  "name": "quota-autoresume",
+  "version": "1.0.0",
+  "description": "Resumes Codex tasks that stopped because the plan quota ran out, right after the next quota reset.",
+  "author": {
+    "name": "local"
+  },
+  "license": "MIT",
+  "keywords": [
+    "quota",
+    "rate-limit",
+    "resume",
+    "auto-resume",
+    "额度",
+    "限流"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Quota Auto-Resume",
+    "shortDescription": "Resume quota-exhausted tasks after the reset",
+    "longDescription": "Watches Codex rollout files for turns that failed because the plan quota ran out (HTTP 429, rate limit, quota exhausted, 余额不足 / 额度不足). Those threads are parked instead of lost, and a short continue message is handed back to them at the next quota reset boundary (05:00, 10:00, 15:00, 20:00 and 24:00 local time by default).",
+    "developerName": "local",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Show which tasks are waiting for a quota reset",
+      "Resume the parked tasks right now",
+      "Check whether the quota auto-resume daemon is running"
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "quota_autoresume": {
+      "command": "node",
+      "args": ["./scripts/mcp-server.mjs"],
+      "cwd": ".",
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 120,
+      "env_vars": [
+        "CODEX_HOME",
+        "CODEX_CLI_PATH",
+        "PATH",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "HOME",
+        "APPDATA",
+        "SystemRoot",
+        "TEMP",
+        "TMP"
+      ]
+    }
+  }
+}

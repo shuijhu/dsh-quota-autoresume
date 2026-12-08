@@ -1,2 +1,5 @@
 state.json
 plugin.log
+codex/state.json
+codex/plugin.log
+node_modules/

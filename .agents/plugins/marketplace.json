@@ -1,0 +1,20 @@
+{
+  "name": "local-quota",
+  "interface": {
+    "displayName": "Local Quota"
+  },
+  "plugins": [
+    {
+      "name": "quota-autoresume",
+      "source": {
+        "source": "local",
+        "path": "./codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
