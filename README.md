@@ -1,5 +1,7 @@
 # Quota Auto-Resume (套餐额度自动续跑)
 
+**English** | [简体中文](README.zh-CN.md)
+
 A DeepSeek Harness plugin that keeps a task alive across a plan-quota reset.
 
 > This repository ships **two** ports of the same idea:
